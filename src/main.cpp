@@ -436,7 +436,7 @@ static void saveReport() {
         WideCharToMultiByte(CP_UTF8, 0, t.c_str(), -1, u, sizeof u, nullptr, nullptr);
         fprintf(f, "%s\r\n", u);
     };
-    line(L"GearTray 1.0.0");
+    line(L"GearTray 1.1.0");
     ui::Device d[2];
     getDevices(d);
     line(describe(d[0]));

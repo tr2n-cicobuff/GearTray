@@ -42,7 +42,7 @@ inline double total(const std::vector<Band>& v, double f) {
 
 // ---------- Настройки ----------
 struct Settings {
-    bool earsOn = true;                                 // Громкость, Бас, Низ голоса, Голоса, Шипение, Воздух
+    bool earsOn = false;                                // Громкость, Бас, Низ голоса, Голоса, Шипение, Воздух
     double ears[6] = {-6, 0, 0, 0, 0, 0};
     bool micOn = false, denoise = true;                 // Громкость, Тепло, Гул, Разборчивость, Шипение
     double mic[5] = {36, 5.3, -6.0, 4.7, -6.5};
@@ -107,12 +107,17 @@ inline std::string micText(const Settings& s, const std::string& plugin, const s
 }
 
 // ---------- Устройства ----------
+struct Device { int kind; std::wstring id, name; };     // kind: 0 = воспроизведение, 1 = микрофон
+struct Choice { wchar_t id[2][160], name[2][128]; };    // что выбрали в списке, пустой id = Hator автоматически
 struct Endpoints {
     std::vector<std::wstring> ears, mic;                // номера {xxxxxxxx-...} наушников и микрофона
+    std::wstring title[2];                              // названия для окна
+    bool present[2] = {false, false};                   // подключено ли прямо сейчас
     std::wstring micId;
     DWORD micRate = 0;
     float micVolume = 1;                                // громкость микрофона в самой Windows, 0..1
 };
+const PROPERTYKEY KEY_Name = {{0xa45c254e, 0xdf1c, 0x4efd, {0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0}}, 14};
 const PROPERTYKEY KEY_Adapter = {{0x026e516e, 0xb814, 0x414b, {0x83, 0xcd, 0x85, 0x6d, 0x6f, 0xef, 0x48, 0x22}}, 2};
 const CLSID CLSID_Enum = {0xBCDE0395, 0xE52F, 0x467C, {0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E}};
 const IID IID_Enum = {0xA95664D2, 0x9614, 0x4F35, {0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6}};
@@ -125,8 +130,16 @@ inline IMMDeviceEnumerator* enumerator() {
     return e;
 }
 inline float micVolume(const std::wstring& id, float set = -1);
-inline Endpoints findEndpoints() {
-    Endpoints r;
+
+inline std::wstring property(IPropertyStore* ps, const PROPERTYKEY& k) {
+    PROPVARIANT v{};
+    std::wstring r;
+    if (SUCCEEDED(ps->GetValue(k, &v)) && v.vt == VT_LPWSTR && v.pwszVal) r = v.pwszVal;
+    PropVariantClear(&v);
+    return r;
+}
+inline std::vector<Device> listDevices(std::vector<bool>* hator = nullptr) {    // всё, что подключено сейчас
+    std::vector<Device> r;
     auto* e = enumerator();
     if (!e) return r;
     for (EDataFlow flow : {eRender, eCapture}) {
@@ -138,34 +151,63 @@ inline Endpoints findEndpoints() {
             IMMDevice* d = nullptr;
             IPropertyStore* ps = nullptr;
             LPWSTR id = nullptr;
-            PROPVARIANT v{};
-            if (SUCCEEDED(list->Item(i, &d)) && SUCCEEDED(d->OpenPropertyStore(STGM_READ, &ps)) &&
-                SUCCEEDED(ps->GetValue(KEY_Adapter, &v)) && v.vt == VT_LPWSTR && v.pwszVal && SUCCEEDED(d->GetId(&id))) {
-                std::wstring name = v.pwszVal, s = id;
-                CharUpperBuffW(name.data(), DWORD(name.size()));
-                size_t p = s.rfind(L'{');
-                if (name.find(L"HYPERPUNK 3") != std::wstring::npos && p != std::wstring::npos) {
-                    (flow == eRender ? r.ears : r.mic).push_back(s.substr(p));
-                    if (flow == eCapture && r.micId.empty()) {
-                        r.micId = s;
-                        IAudioClient* c = nullptr;
-                        WAVEFORMATEX* f = nullptr;
-                        if (SUCCEEDED(d->Activate(IID_Client, CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&c))) && SUCCEEDED(c->GetMixFormat(&f)) && f) {
-                            r.micRate = f->nSamplesPerSec;
-                            CoTaskMemFree(f);
-                        }
-                        if (c) c->Release();
-                    }
-                }
+            if (SUCCEEDED(list->Item(i, &d)) && SUCCEEDED(d->OpenPropertyStore(STGM_READ, &ps)) && SUCCEEDED(d->GetId(&id))) {
+                std::wstring adapter = property(ps, KEY_Adapter);
+                CharUpperBuffW(adapter.data(), DWORD(adapter.size()));
+                r.push_back({flow == eCapture, id, property(ps, KEY_Name)});
+                if (hator) hator->push_back(adapter.find(L"HYPERPUNK 3") != std::wstring::npos);
             }
             if (id) CoTaskMemFree(id);
-            PropVariantClear(&v);
             if (ps) ps->Release();
             if (d) d->Release();
         }
         list->Release();
     }
     e->Release();
+    return r;
+}
+inline std::wstring guidOf(const std::wstring& id) { size_t p = id.rfind(L'{'); return p == std::wstring::npos ? L"" : id.substr(p); }
+
+// Из списка и выбора получаем, с чем работать. Отдельно от Windows, поэтому легко проверить
+inline Endpoints resolve(const std::vector<Device>& all, const std::vector<bool>& hator, Choice& c) {
+    Endpoints r;
+    for (int k = 0; k < 2; k++) {
+        auto& out = k ? r.mic : r.ears;
+        const Device* hit = nullptr;
+        if (c.id[k][0]) {
+            for (auto& d : all) if (d.kind == k && d.id == c.id[k]) hit = &d;
+            if (!hit) for (auto& d : all) if (d.kind == k && d.name == c.name[k]) hit = &d;       // то же устройство в другом порту
+            if (hit) { lstrcpynW(c.id[k], hit->id.c_str(), 160); lstrcpynW(c.name[k], hit->name.c_str(), 128); }
+            out.push_back(guidOf(c.id[k]));             // настройки держим и для отключённого устройства
+            r.title[k] = c.name[k];
+        } else {
+            for (size_t i = 0; i < all.size(); i++) if (all[i].kind == k && hator[i]) {
+                out.push_back(guidOf(all[i].id));
+                if (!hit) hit = &all[i];
+            }
+            if (hit) r.title[k] = hit->name;
+        }
+        r.present[k] = hit != nullptr;
+        if (k && hit) r.micId = hit->id;
+    }
+    return r;
+}
+inline Endpoints findEndpoints(Choice& c) {
+    std::vector<bool> hator;
+    auto all = listDevices(&hator);
+    Endpoints r = resolve(all, hator, c);
+    auto* e = enumerator();
+    IMMDevice* d = nullptr;
+    IAudioClient* cl = nullptr;
+    WAVEFORMATEX* f = nullptr;
+    if (e && !r.micId.empty() && SUCCEEDED(e->GetDevice(r.micId.c_str(), &d)) &&
+        SUCCEEDED(d->Activate(IID_Client, CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&cl))) && SUCCEEDED(cl->GetMixFormat(&f)) && f) {
+        r.micRate = f->nSamplesPerSec;
+        CoTaskMemFree(f);
+    }
+    if (cl) cl->Release();
+    if (d) d->Release();
+    if (e) e->Release();
     r.micVolume = micVolume(r.micId);
     return r;
 }
@@ -189,6 +231,11 @@ inline float micVolume(const std::wstring& id, float set) {
 
 // ---------- Equalizer APO ----------
 const wchar_t* const APO_KEY = L"SOFTWARE\\EqualizerAPO";
+inline std::wstring installDir() {
+    wchar_t b[MAX_PATH]{};
+    DWORD n = sizeof b;
+    return RegGetValueW(HKEY_LOCAL_MACHINE, APO_KEY, L"InstallPath", RRF_RT_REG_SZ, nullptr, b, &n) == ERROR_SUCCESS ? b : L"";
+}
 inline std::wstring configDir() {
     wchar_t b[MAX_PATH]{};
     DWORD n = sizeof b;

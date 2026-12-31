@@ -2,6 +2,7 @@
 #pragma once
 #include <dwmapi.h>
 #include <commdlg.h>
+#include <shellapi.h>
 #include <tlhelp32.h>
 #include "audio.h"
 #include "lang.h"
@@ -12,7 +13,7 @@ namespace settings {
 using namespace Gdiplus;
 using audio::Settings;
 
-const int W = 740, H = 616, SIDE = 176, L = SIDE + 28, R = W - 28;
+const int W = 740, H = 642, SIDE = 176, L = SIDE + 28, R = W - 28;
 enum Type { Tab, Toggle, Preset, Mine, Slider, Button };
 struct Control {
     Type type;
@@ -24,7 +25,7 @@ struct Control {
     bool* flag = nullptr;
     bool enabled = true;
 };
-enum { B_COMPARE = 1, B_BEFORE, B_AFTER, B_VOLUME, B_SAVE, B_MOUSE, B_REPORT, B_ADD, B_RULE = 100 };
+enum { B_COMPARE = 1, B_BEFORE, B_AFTER, B_VOLUME, B_SAVE, B_MOUSE, B_REPORT, B_ADD, B_DEVICE, B_APO, B_RULE = 100 };
 enum { T_EARS, T_MIC, T_MOUSE, T_AUTO };
 enum class Phase { Idle, Before, Switch, After, Done, Failed };
 
@@ -34,6 +35,7 @@ inline UINT reportCommand = 0;
 inline HANDLE stop, worker;                             // stop = "программа закрывается"
 inline Settings s;
 inline audio::Endpoints ep;
+inline audio::Choice choice{};                          // выбранные наушники и микрофон
 inline int tab = 0, hot = -1, focus = -1, drag = -1;
 inline bool keyboard = false, saveError = false, apoFound = false, onEars = false, onMic = false;
 inline std::atomic<int> phase{int(Phase::Idle)};
@@ -85,8 +87,14 @@ const Named EARS[] = {{T(L"Как сейчас"), {-6, 0, 0, 0, 0, 0, 0}}, {T(L"
 const Named MIC[] = {{T(L"Тёплый"), {36, 5.3, -6.0, 4.7, -6.5}}, {T(L"Чёткий"), {38, 0, -7, 9, -6}}, {T(L"Только громче"), {36, 0, 0, 0, 0}}};
 inline int valueCount() { return tab ? 5 : 7; }
 inline double& value(int i) { return tab ? s.mic[i] : i < 6 ? s.ears[i] : s.width; }
-inline bool isPreset(const Named& n) {
-    for (int i = 0; i < valueCount(); i++) if (std::fabs(n.v[i] - value(i)) > 0.05) return false;
+inline bool isHator(int kind) { return !choice.id[kind][0] || std::wstring(choice.name[kind]).find(L"HYPERPUNK 3") != std::wstring::npos; }
+// Микрофон Hator очень тихий, поэтому его пресеты прибавляют 36 дБ. Обычному столько нельзя
+inline double presetValue(int kind, int preset, int i) {
+    if (kind && !i && !isHator(1)) return preset == 2 ? 12 : 0;
+    return (kind ? MIC : EARS)[preset].v[i];
+}
+inline bool isPreset(int preset) {
+    for (int i = 0; i < valueCount(); i++) if (std::fabs(presetValue(tab, preset, i) - value(i)) > 0.05) return false;
     return true;
 }
 
@@ -175,9 +183,9 @@ inline std::wstring presetName(int kind, int code) {
 }
 inline void putPreset(int kind, int code) {             // перенести пресет в ползунки, без записи
     if (!presetExists(kind, code)) return;
-    const double* v = code >= OWN ? own[kind][code - OWN].v : (kind ? MIC : EARS)[code].v;
-    for (int i = 0; i < (kind ? 5 : 6); i++) (kind ? s.mic : s.ears)[i] = v[i];
-    if (!kind) s.width = v[6];
+    auto v = [&](int i) { return code >= OWN ? own[kind][code - OWN].v[i] : presetValue(kind, code, i); };
+    for (int i = 0; i < (kind ? 5 : 6); i++) (kind ? s.mic : s.ears)[i] = v(i);
+    if (!kind) s.width = v(6);
     if (kind && code >= OWN) s.denoise = own[1][code - OWN].denoise != 0;
     (kind ? s.micOn : s.earsOn) = true;
 }
@@ -343,11 +351,14 @@ inline void layout() {
     }
     bool on = tab ? s.micOn : s.earsOn;
     list.push_back({Toggle, 0, RectF(R - 44, 26, 44, 24), T(L"Обработка"), 0, 0, nullptr, tab ? &s.micOn : &s.earsOn, !busy()});
+    bool needApo = !apoFound, needMark = apoFound && !(tab ? ep.mic : ep.ears).empty() && !(tab ? onMic : onEars);
+    list.push_back({Button, B_DEVICE, RectF(L, 59, needApo || needMark ? 296.f : 380.f, 30), ep.title[tab].empty() ? T(L"Выбрать устройство") : ep.title[tab], 0, 0, nullptr, nullptr, !busy()});
+    if (needApo || needMark) list.push_back({Button, B_APO, RectF(L + 304, 59, REAL(R - L - 304), 30), needApo ? T(L"Скачать Equalizer APO") : T(L"Открыть Device Selector")});
     REAL x = L;
     auto chips = [&](const Named* n, int count) {
         for (int i = 0; i < count; i++) {
             REAL w = 30 + 7.6f * REAL(wcslen(n[i].name));
-            list.push_back({Preset, i, RectF(x, 92, w, 32), n[i].name, 0, 0, nullptr, nullptr, on && !busy()});
+            list.push_back({Preset, i, RectF(x, 118, w, 32), n[i].name, 0, 0, nullptr, nullptr, on && !busy()});
             x += w + 8;
         }
     };
@@ -357,23 +368,23 @@ inline void layout() {
         std::wstring n = editing == i ? editText : own[tab][i].name;
         REAL w = std::fmax(56.f, 28 + 7.7f * REAL(n.size() + (editing == i)));
         w = std::fmin(w, 121.f);
-        list.push_back({Mine, i, RectF(x, 132, w, 32), n, 0, 0, nullptr, nullptr, on && !busy()});
+        list.push_back({Mine, i, RectF(x, 158, w, 32), n, 0, 0, nullptr, nullptr, on && !busy()});
         x += w + 8;
     }
-    if (ownCount() < MAX_MINE) list.push_back({Button, B_SAVE, RectF(x, 132, ownCount() ? 116.f : 184.f, 32), ownCount() ? T(L"+ Сохранить") : T(L"+ Сохранить мой пресет"), 0, 0, nullptr, nullptr, on && !busy() && editing < 0});
+    if (ownCount() < MAX_MINE) list.push_back({Button, B_SAVE, RectF(x, 158, ownCount() ? 116.f : 184.f, 32), ownCount() ? T(L"+ Сохранить") : T(L"+ Сохранить мой пресет"), 0, 0, nullptr, nullptr, on && !busy() && editing < 0});
     static const wchar_t* en[] = {T(L"Громкость"), T(L"Бас"), T(L"Низ голоса"), T(L"Голоса и шаги"), T(L"Шипение"), T(L"Воздух"), T(L"Простор")};
     static const wchar_t* mn[] = {T(L"Громкость"), T(L"Тепло"), T(L"Гул"), T(L"Разборчивость"), T(L"Шипение")};
     for (int i = 0; i < valueCount(); i++) {
         double lo = i == 6 ? 0 : i ? -12 : tab ? 0 : -20, hi = i == 6 ? 100 : i ? 12 : tab ? 50 : 0;
-        list.push_back({Slider, i, RectF(L, 318.f + i * 34, REAL(R - L), 34), tab ? mn[i] : en[i], lo, hi, &value(i), nullptr, on && !busy()});
+        list.push_back({Slider, i, RectF(L, 344.f + i * 34, REAL(R - L), 34), tab ? mn[i] : en[i], lo, hi, &value(i), nullptr, on && !busy()});
     }
     if (tab && ep.micVolume < 0.95f) list.push_back({Button, B_VOLUME, RectF(12, H - 58, SIDE - 24, 36), T(L"Поднять до 100%"), 0, 0, nullptr, nullptr, !busy()});
     if (tab) {
-        list.push_back({Toggle, 1, RectF(R - 44, 493, 44, 24), T(L"Убирать фоновый шум"), 0, 0, nullptr, &s.denoise, on && !busy()});
-        bool can = !ep.micId.empty() && on && !busy();
-        list.push_back({Button, B_COMPARE, RectF(L, 558, 184, 36), T(L"Записать и сравнить"), 0, 0, nullptr, nullptr, can});
-        list.push_back({Button, B_BEFORE, RectF(L + 196, 558, 104, 36), T(L"Слушать до"), 0, 0, nullptr, nullptr, !before.empty() && !busy()});
-        list.push_back({Button, B_AFTER, RectF(L + 308, 558, 124, 36), T(L"Слушать после"), 0, 0, nullptr, nullptr, !after.empty() && !busy()});
+        list.push_back({Toggle, 1, RectF(R - 44, 519, 44, 24), T(L"Убирать фоновый шум"), 0, 0, nullptr, &s.denoise, on && !busy()});
+        bool can = !ep.micId.empty() && ep.present[1] && on && !busy();
+        list.push_back({Button, B_COMPARE, RectF(L, 584, 184, 36), T(L"Записать и сравнить"), 0, 0, nullptr, nullptr, can});
+        list.push_back({Button, B_BEFORE, RectF(L + 196, 584, 104, 36), T(L"Слушать до"), 0, 0, nullptr, nullptr, !before.empty() && !busy()});
+        list.push_back({Button, B_AFTER, RectF(L + 308, 584, 124, 36), T(L"Слушать после"), 0, 0, nullptr, nullptr, !after.empty() && !busy()});
     }
 }
 
@@ -381,8 +392,9 @@ inline std::wstring status(bool& bad) {
     bad = true;
     if (!apoFound) return T(L"Не вижу Equalizer APO. Без неё настройки не заработают.");
     if (saveError) return T(L"Не получилось сохранить настройки в папку Equalizer APO.");
-    if (tab ? ep.mic.empty() : ep.ears.empty()) return tab ? T(L"Не вижу микрофон Hator. Включи наушники.") : T(L"Не вижу наушники Hator. Включи их.");
+    if (tab ? ep.mic.empty() : ep.ears.empty()) return tab ? T(L"Сначала выбери микрофон в списке выше.") : T(L"Сначала выбери наушники в списке выше.");
     if (tab ? !onMic : !onEars) return tab ? T(L"Отметь микрофон в Device Selector, Equalizer APO.") : T(L"Отметь динамики в Device Selector, Equalizer APO.");
+    if (!ep.present[tab]) return T(L"Сейчас не подключено. Настройки сохранятся и заработают позже.");
     if (tab && s.micOn && s.denoise && ep.micRate && ep.micRate != 48000)
         return T(L"Шумодав не работает: микрофон на ") + std::to_wstring(ep.micRate) + T(L" Гц, а нужно 48000.");
     bad = false;
@@ -407,7 +419,7 @@ inline Color accent(255, 111, 211, 155), dim(255, 128, 122, 127), panel(255, 51,
 inline void label(Graphics& g, const std::wstring& t, REAL x, REAL y, REAL px, Color c, bool bold = false, int align = 0) { ui::text(g, t, x, y, px, bold, c, align); }
 
 inline void drawGraph(Graphics& g) {
-    const REAL x0 = L, y0 = 180, w = REAL(R - L), h = 124, mid = y0 + 56, unit = 3.6f;   // unit = точек на децибел
+    const REAL x0 = L, y0 = 206, w = REAL(R - L), h = 124, mid = y0 + 56, unit = 3.6f;   // unit = точек на децибел
     ui::fillRound(g, Color(255, 30, 27, 29), x0, y0, w, h, 8);
     auto X = [&](double f) { return REAL(x0 + 12 + (w - 24) * std::log10(f / 30) / std::log10(20000.0 / 30)); };
     Pen grid(Color(255, 56, 51, 55), 1);
@@ -507,7 +519,7 @@ inline void draw(Graphics& g) {
     else {
         bool bad = false;
         std::wstring st = status(bad);
-        label(g, st, L, 68, 13, bad ? Color(255, 255, 176, 140) : ui::soft);
+        label(g, st, L, 104, 13, bad ? Color(255, 255, 176, 140) : ui::soft);
         drawGraph(g);
     }
     for (int i = 0; i < int(list.size()); i++) {
@@ -555,7 +567,7 @@ inline void draw(Graphics& g) {
                 break;
             }
             case Preset: {
-                bool on = isPreset((tab ? MIC : EARS)[c.id]) && c.enabled;
+                bool on = isPreset(c.id) && c.enabled;
                 ui::fillRound(g, on ? accent : over ? Color(255, 68, 62, 67) : panel, b.X, b.Y, b.Width, b.Height, 15.9f);
                 REAL tw = ui::text(g, c.name, 0, 0, 13, false, ink, 0, false);
                 label(g, c.name, b.X + (b.Width - tw) / 2, my, 13, on ? Color(255, 18, 36, 26) : ink);
@@ -594,6 +606,16 @@ inline void draw(Graphics& g) {
                 break;
             }
             case Button: {
+                if (c.id == B_DEVICE) {                 // список: текст слева, стрелка справа
+                    ui::fillRound(g, over ? Color(255, 68, 62, 67) : panel, b.X, b.Y, b.Width, b.Height, 6);
+                    std::wstring t = c.name;
+                    while (t.size() > 3 && ui::text(g, t, 0, 0, 13, false, ink, 0, false) > b.Width - 46) { t.resize(t.size() - (t.back() == 0x2026 ? 2 : 1)); t += L'\x2026'; }
+                    label(g, t, b.X + 12, my, 13, ink);
+                    Pen pen(ink, 1.4f);
+                    PointF v[] = {{b.X + b.Width - 23, my - 2}, {b.X + b.Width - 18, my + 3}, {b.X + b.Width - 13, my - 2}};
+                    g.DrawLines(&pen, v, 3);
+                    break;
+                }
                 bool main = c.id == B_COMPARE;
                 Color back = !c.enabled ? Color(255, 46, 42, 45) : main ? accent : over ? Color(255, 68, 62, 67) : panel;
                 ui::fillRound(g, back, b.X, b.Y, b.Width, b.Height, c.id == B_SAVE ? 15.9f : 6);
@@ -613,13 +635,21 @@ inline void draw(Graphics& g) {
         label(g, T(L"Микрофон в Windows:"), 16, H - 94, 12, ui::soft);
         label(g, std::to_wstring(int(ep.micVolume * 100 + .5f)) + T(L"%, это тихо"), 16, H - 76, 12, ui::soft);
     }
-    if (tab == T_MIC) label(g, compareText(), L, 538, 13, phase == int(Phase::Failed) ? Color(255, 255, 176, 140) : accent);
+    if (tab == T_MIC) label(g, compareText(), L, 564, 13, phase == int(Phase::Failed) ? Color(255, 255, 176, 140) : accent);
 }
 
 // ---------- Действия ----------
 inline void redraw() { layout(); if (wnd) InvalidateRect(wnd, nullptr, FALSE); }
+inline void saveChoice() { RegSetKeyValueW(HKEY_CURRENT_USER, KEY, L"Devices", REG_BINARY, &choice, sizeof choice); }
+inline void loadChoice() {
+    DWORD n = sizeof choice;
+    if (RegGetValueW(HKEY_CURRENT_USER, KEY, L"Devices", RRF_RT_REG_BINARY, nullptr, &choice, &n) != ERROR_SUCCESS || n != sizeof choice) choice = {};
+    for (int k = 0; k < 2; k++) choice.id[k][159] = choice.name[k][127] = 0;
+}
 inline void look() {                                    // что сейчас подключено
-    ep = audio::findEndpoints();
+    audio::Choice was = choice;
+    ep = audio::findEndpoints(choice);
+    if (memcmp(&was, &choice, sizeof choice)) saveChoice();
     apoFound = !audio::configDir().empty();
     onEars = audio::installedOn(ep.ears);
     onMic = audio::installedOn(ep.mic);
@@ -676,8 +706,7 @@ inline void useOwn(int i) {
     applyNow();
 }
 inline void usePreset(int i) {
-    const Named& n = (tab ? MIC : EARS)[i];
-    for (int k = 0; k < valueCount(); k++) value(k) = n.v[k];
+    for (int k = 0; k < valueCount(); k++) value(k) = presetValue(tab, i, k);
     applyNow();
 }
 inline void ownMenu(int i) {                            // правая кнопка по своему пресету
@@ -696,6 +725,39 @@ inline void ownMenu(int i) {                            // правая кноп
     hot = -1;
     redraw();
 }
+inline void pickDevice(int kind, const audio::Device* d) {              // nullptr = Hator автоматически
+    bool was = isHator(kind);
+    choice.id[kind][0] = choice.name[kind][0] = 0;
+    if (d) { lstrcpynW(choice.id[kind], d->id.c_str(), 160); lstrcpynW(choice.name[kind], d->name.c_str(), 128); }
+    if (kind && was != isHator(1)) s.mic[0] = was ? 0 : 36;               // громкость под новый микрофон
+    saveChoice();
+    look();
+    applyNow();
+}
+inline void chooseDevice() {
+    auto all = audio::listDevices();
+    HMENU m = CreatePopupMenu();
+    AppendMenuW(m, choice.id[tab][0] ? 0 : MF_CHECKED, 1, T(L"Hator Hyperpunk 3, найти автоматически"));
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    for (size_t i = 0; i < all.size(); i++) {
+        if (all[i].kind != tab) continue;
+        std::wstring t = all[i].name;
+        for (size_t p = 0; (p = t.find(L'&', p)) != std::wstring::npos; p += 2) t.insert(p, 1, L'&');
+        if (apoFound && !audio::installedOn({audio::guidOf(all[i].id)})) t += std::wstring(L"\t") + T(L"не отмечено в Equalizer APO");
+        AppendMenuW(m, all[i].id == choice.id[tab] ? MF_CHECKED : 0, i + 2, t.c_str());
+    }
+    POINT p{LONG(L * scale), LONG(91 * scale)};
+    ClientToScreen(wnd, &p);
+    UINT id = TrackPopupMenu(m, TPM_RETURNCMD, p.x, p.y, 0, wnd, nullptr);
+    DestroyMenu(m);
+    if (id) pickDevice(tab, id == 1 ? nullptr : &all[id - 2]);
+}
+inline void openApo() {
+    if (!apoFound) { ShellExecuteW(wnd, L"open", L"https://sourceforge.net/projects/equalizerapo/", nullptr, nullptr, SW_SHOWNORMAL); return; }
+    std::wstring dir = audio::installDir();
+    for (const wchar_t* f : {L"\\DeviceSelector.exe", L"\\Configurator.exe"})
+        if (GetFileAttributesW((dir + f).c_str()) != INVALID_FILE_ATTRIBUTES) { ShellExecuteW(wnd, L"open", (dir + f).c_str(), nullptr, dir.c_str(), SW_SHOWNORMAL); return; }
+}
 inline void activate(const Control& c) {
     if (!c.enabled) return;
     switch (c.type) {
@@ -707,7 +769,9 @@ inline void activate(const Control& c) {
             else if (c.id == B_ADD) chooseProgram();
             else if (c.id == B_MOUSE) askMouse();
             else if (c.id == B_REPORT) PostMessageW(owner, WM_COMMAND, reportCommand, 0);
-            else if (c.id == B_SAVE) { addOwn(); redraw(); } else if (c.id == B_COMPARE) compare(); else if (c.id == B_VOLUME) { ep.micVolume = audio::micVolume(ep.micId, 1); redraw(); } else play(c.id == B_BEFORE ? before : after); break;
+            else if (c.id == B_SAVE) { addOwn(); redraw(); }
+            else if (c.id == B_DEVICE) chooseDevice();
+            else if (c.id == B_APO) openApo(); else if (c.id == B_COMPARE) compare(); else if (c.id == B_VOLUME) { ep.micVolume = audio::micVolume(ep.micId, 1); redraw(); } else play(c.id == B_BEFORE ? before : after); break;
         default: break;
     }
 }
@@ -846,6 +910,7 @@ inline void loadOnce() {                                // первый вызо
     bool old = load();
     loadOwn();
     loadRules();
+    loadChoice();
     look();
     if (old || audio::previousConfig()) applyNow();
 }
@@ -861,7 +926,7 @@ inline void addMenus(HMENU menu) {
         bool on = tab ? s.micOn : s.earsOn;
         UINT base = MENU_FIRST + UINT(tab) * 50;
         auto add = [&](UINT id, const wchar_t* name, bool now) { AppendMenuW(sub, now && on ? MF_CHECKED : 0, id, name); };
-        for (int i = 0; i < (tab ? 3 : 5); i++) add(base + UINT(i), (tab ? MIC : EARS)[i].name, isPreset((tab ? MIC : EARS)[i]));
+        for (int i = 0; i < (tab ? 3 : 5); i++) add(base + UINT(i), (tab ? MIC : EARS)[i].name, isPreset(i));
         if (ownCount()) AppendMenuW(sub, MF_SEPARATOR, 0, nullptr);
         for (int i = 0; i < ownCount(); i++) add(base + 20 + UINT(i), own[tab][i].name, isOwn(own[tab][i]));
         AppendMenuW(menu, MF_POPUP | (busy() || editing >= 0 ? MF_GRAYED : 0), reinterpret_cast<UINT_PTR>(sub), tab ? T(L"Микрофон") : T(L"Наушники"));

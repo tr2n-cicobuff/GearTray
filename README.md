@@ -2,7 +2,7 @@
 
 A small Windows tray app for gaming gear: battery level, headphone sound, microphone cleanup and mouse info in one window. One exe, no installer.
 
-The first version supports HATOR devices. Support for other headphones and microphones is planned.
+Sound and microphone settings work with any headphones and microphone that Equalizer APO supports. Battery level and mouse info work only with the HATOR devices listed below.
 
 > Unofficial project. Not affiliated with or endorsed by HATOR. HATOR is a trademark of its owner.
 
@@ -12,6 +12,7 @@ The first version supports HATOR devices. Support for other headphones and micro
 
 ## Features
 
+- **Any headphones and microphone:** choose them from a list, HATOR Hyperpunk 3 is found automatically
 - **Battery** of the mouse and headphones in the tray, with a low battery warning at 20%
 - **Headphones:** equalizer, stereo width, ready-made and custom presets
 - **Microphone:** equalizer, volume leveling, background noise removal, record and compare before and after
@@ -33,7 +34,8 @@ Other models may work partly or not at all. If yours does not, open the Mouse ta
 1. Download `GearTray.exe` from Releases and run it. Windows may warn about an unknown publisher because the file is not signed.
 2. For the headphone battery, keep Bluetooth on in Windows. Pairing is not needed, sound stays on the 2.4 GHz dongle.
 3. For sound and microphone settings, install [Equalizer APO](https://sourceforge.net/projects/equalizerapo/), select the headphones and the microphone in its Device Selector, then restart the PC.
-4. Hover over the tray icon for a quick look, click for the panel, double-click for settings.
+4. Open settings and choose your headphones and microphone in the list at the top of each tab.
+5. Hover over the tray icon for a quick look, click for the panel, double-click for settings.
 
 The app backs up your previous Equalizer APO config as `config-before-geartray.txt`.
 
