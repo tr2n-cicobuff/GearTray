@@ -1,0 +1,17 @@
+# сборка
+*.exe
+*.o
+*.obj
+*.res
+*.pdb
+build/
+.vs/
+.vscode/
+
+# личное: отчёты и записи с компьютера
+geartray-log.txt
+hator-log.txt
+*.log
+*.wav
+*.mp3
+*.mp4
